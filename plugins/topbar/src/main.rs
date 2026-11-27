@@ -146,12 +146,6 @@ static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static DESK_HIDE: AtomicBool = AtomicBool::new(false); // the desktop in front and the pointer away from the bar for 2 s
 static WIN_ALONE: AtomicBool = AtomicBool::new(false);
 static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook thread
-static BAR_BG: AtomicIsize = AtomicIsize::new(0); // the translucent background window behind the bar
-static GLASS: AtomicBool = AtomicBool::new(false); // the bar draws only content; BAR_BG supplies the background
-static SYNCING_BG: AtomicBool = AtomicBool::new(false); // guards the z-order hand-off between the two windows
-fn bg_key() -> u32 {
-    pal().bg ^ 0x000101 // just off the panel colour: keyed out, but anti-aliased edges blend into the background
-}
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
 const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our power-user menu (start_menu)
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
@@ -738,42 +732,6 @@ unsafe fn hide_taskbar_if_shown() {
     }
 }
 
-/// Keeps the translucent background window under the bar (same place, size and visibility).
-unsafe fn sync_bg(hwnd: HWND) {
-    let bg = BAR_BG.load(Relaxed) as HWND;
-    if bg.is_null() || SYNCING_BG.swap(true, Relaxed) {
-        return;
-    }
-    let mut r: RECT = zeroed();
-    GetWindowRect(hwnd, &mut r);
-    SetWindowPos(bg, hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    if IsWindowVisible(hwnd) != 0 {
-        ShowWindow(bg, SW_SHOWNA);
-    } else {
-        ShowWindow(bg, SW_HIDE);
-    }
-    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    SYNCING_BG.store(false, Relaxed);
-}
-
-/// The bar itself becomes a colour-keyed layer with opaque controls; the background window supplies the translucent part.
-pub(crate) unsafe fn apply_glass(hwnd: HWND) {
-    let bg = BAR_BG.load(Relaxed) as HWND;
-    let opacity = i18n::style::bar_opacity() as u32;
-    if bg.is_null() {
-        GLASS.store(false, Relaxed);
-        SetLayeredWindowAttributes(hwnd, 0, (255 * opacity / 100) as u8, LWA_ALPHA);
-        return;
-    }
-    GLASS.store(true, Relaxed);
-    SetLayeredWindowAttributes(hwnd, bg_key(), 0, LWA_COLORKEY);
-    // acrylic-like tint: even 100 % keeps most of the wallpaper visible, 40 % is much lighter
-    let alpha = (0x20 + opacity * 0x50 / 100).min(255) as u8;
-    SetLayeredWindowAttributes(bg, 0, alpha, LWA_ALPHA);
-    sync_bg(hwnd);
-    InvalidateRect(bg, null(), 0);
-}
-
 /// Reserves the bottom strip of the primary monitor (maximized windows stay above it).
 unsafe fn place(hwnd: HWND) {
     apply_opacity(hwnd);
@@ -814,10 +772,6 @@ unsafe fn place(hwnd: HWND) {
     let (x, w) = bar_x_w();
     // the dock is a pill; the other styles a plain strip
     SetWindowRgn(hwnd, if dock() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
-    let bg = BAR_BG.load(Relaxed) as HWND;
-    if !bg.is_null() {
-        SetWindowRgn(bg, if dock() { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
-    }
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE);
     } else {
@@ -2015,22 +1969,6 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     dc
 }
 
-unsafe extern "system" fn bg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = zeroed();
-            let dc = BeginPaint(hwnd, &mut ps);
-            let mut cr: RECT = zeroed();
-            GetClientRect(hwnd, &mut cr);
-            BitBlt(dc, 0, 0, cr.right, cr.bottom, bg_layer(dc, cr), 0, 0, SRCCOPY);
-            EndPaint(hwnd, &ps);
-            0
-        }
-        WM_ERASEBKGND => 1,
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
-
 /// The bar's four fonts, made again only when the scale or the style's faces change.
 unsafe fn bar_fonts() -> [HFONT; 4] {
     let key = key_of((SCALE.get().to_bits(), ui_face(), winrust_common::style::icon_face()));
@@ -2057,13 +1995,8 @@ unsafe fn paint(hwnd: HWND) {
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
     let old = SelectObject(dc, bmp);
-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied.
-    // In glass mode BAR_BG paints it; the bar itself only has content and a colour-keyed transparent background.
-    if GLASS.load(Relaxed) {
-        fill(dc, cr, bg_key(), 0);
-    } else {
-        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
-    }
+    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
+    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -2614,7 +2547,7 @@ unsafe fn open_launcher() -> bool {
 unsafe fn start_menu() {
     let bar = BAR.load(Relaxed) as HWND;
     // (label in ru/en/ja/pt/zh, target); "!" targets are actions of ours, the rest goes through `open`
-    let tools: [(&str, &str, &str, &str, &str, &str); 15] = [
+    let tools: [(&str, &str, &str, &str, &str, &str); 16] = [
         ("Приложения и возможности", "Apps and Features", "アプリと機能", "Aplicativos e Recursos", "应用和功能", "ms-settings:appsfeatures"),
         ("Электропитание", "Power Options", "電源オプション", "Opções de Energia", "电源选项", "powercfg.cpl"),
         ("Просмотр событий", "Event Viewer", "イベント ビューアー", "Visualizador de Eventos", "事件查看器", "eventvwr.msc"),
@@ -2626,6 +2559,7 @@ unsafe fn start_menu() {
         ("Терминал", "Terminal", "ターミナル", "Terminal", "终端", "!term"),
         ("Диспетчер задач", "Task Manager", "タスク マネージャー", "Gerenciador de Tarefas", "任务管理器", "taskmgr.exe"),
         ("Параметры", "Settings", "設定", "Configurações", "设置", "ms-settings:"),
+        ("Настройки WinRust", "WinRust Settings", "WinRust 設定", "Configurações WinRust", "WinRust 设置", "!winrust"),
         ("Проводник", "File Explorer", "エクスプローラー", "Explorador de Arquivos", "文件资源管理器", "shell:MyComputerFolder"),
         ("Выполнить", "Run", "ファイル名を指定して実行", "Executar", "运行", "!run"),
         ("Рабочий стол", "Desktop", "デスクトップ", "Área de Trabalho", "桌面", "!desktop"),
@@ -2649,6 +2583,7 @@ unsafe fn start_menu() {
                 open(&wide(if wt.is_some() { "wt.exe" } else { "powershell.exe" }));
             }
             "!run" => run_box(),
+            "!winrust" => style_menu(),
             "!desktop" => winrust_common::desktop::toggle(),
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
             "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
@@ -2986,10 +2921,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     match msg {
         WM_PAINT => paint(hwnd),
-        WM_WINDOWPOSCHANGED | WM_SHOWWINDOW => {
-            sync_bg(hwnd);
-            return 0;
-        }
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 2 => {
             KillTimer(hwnd, 2);
@@ -3201,9 +3132,6 @@ fn main() {
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
-        let bgc = wide("topbar_bg");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(bg_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: bgc.as_ptr(), ..zeroed() });
-        BAR_BG.store(CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, bgc.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), hi, null()) as isize, Relaxed);
         // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
         let tc = wide("Shell_TrayWnd");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });
