@@ -1,4 +1,5 @@
 target/
+artifacts/
 /share
 /ripgrep
 /payload/*.exe

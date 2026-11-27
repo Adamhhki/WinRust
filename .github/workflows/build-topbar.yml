@@ -1,0 +1,32 @@
+name: build-topbar
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [mods]
+    paths:
+      - "plugins/topbar/**"
+      - "common/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build-topbar.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+      - name: Build topbar and reshell
+        run: cargo build --release -p topbar -p reshell
+      - name: Upload topbar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: topbar
+          path: |
+            target/release/topbar.exe
+            target/release/reshell.exe
+          if-no-files-found: error
