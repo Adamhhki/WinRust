@@ -149,7 +149,9 @@ static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook t
 static BAR_BG: AtomicIsize = AtomicIsize::new(0); // the translucent background window behind the bar
 static GLASS: AtomicBool = AtomicBool::new(false); // the bar draws only content; BAR_BG supplies the background
 static SYNCING_BG: AtomicBool = AtomicBool::new(false); // guards the z-order hand-off between the two windows
-const BG_KEY: u32 = 0x00FF00FF; // magenta: transparent in the layered bar, never used by the controls
+fn bg_key() -> u32 {
+    pal().bg ^ 0x000101 // just off the panel colour: keyed out, but anti-aliased edges blend into the background
+}
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
 const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our power-user menu (start_menu)
 const NEXT_LANG: u32 = WM_APP + 16; // posted by the keyboard hook: Win+Space with no explorer (wp 1 = Shift held: previous layout)
@@ -764,9 +766,9 @@ pub(crate) unsafe fn apply_glass(hwnd: HWND) {
         return;
     }
     GLASS.store(true, Relaxed);
-    SetLayeredWindowAttributes(hwnd, BG_KEY, 0, LWA_COLORKEY);
-    // acrylic-like tint: even 100 % keeps some wallpaper visible, 40 % is much lighter
-    let alpha = (0x33 + opacity * 0x66 / 100).min(255) as u8;
+    SetLayeredWindowAttributes(hwnd, bg_key(), 0, LWA_COLORKEY);
+    // acrylic-like tint: even 100 % keeps most of the wallpaper visible, 40 % is much lighter
+    let alpha = (0x20 + opacity * 0x50 / 100).min(255) as u8;
     SetLayeredWindowAttributes(bg, 0, alpha, LWA_ALPHA);
     sync_bg(hwnd);
     InvalidateRect(bg, null(), 0);
@@ -2058,7 +2060,7 @@ unsafe fn paint(hwnd: HWND) {
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied.
     // In glass mode BAR_BG paints it; the bar itself only has content and a colour-keyed transparent background.
     if GLASS.load(Relaxed) {
-        fill(dc, cr, BG_KEY, 0);
+        fill(dc, cr, bg_key(), 0);
     } else {
         BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
     }
