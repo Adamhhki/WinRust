@@ -1734,6 +1734,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
     let mut cr: RECT = zeroed();
     GetClientRect(hw, &mut cr);
     BUSY.set(false);
+    let profile = std::env::var_os("WINRUST_FLY_PROFILE").is_some();
+    let paint_t0 = now_ms();
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
     fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
@@ -2307,6 +2309,12 @@ unsafe fn paint(hw: HWND, k: Kind) {
         KillTimer(hw, 2);
     }
     EndPaint(hw, &ps);
+    if profile {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(r"C:\ProgramData\WinRust\fly-profile.log") {
+            _ = writeln!(f, "paint {}ms", now_ms() - paint_t0);
+        }
+    }
 }
 
 // ---------- window proc ----------
