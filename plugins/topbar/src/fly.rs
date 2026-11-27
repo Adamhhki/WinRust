@@ -787,13 +787,13 @@ fn filtered_inner(q: &str, all: bool) -> Vec<usize> {
 fn filtered() -> Vec<usize> {
     let q = QUERY.with_borrow(|q| q.to_lowercase());
     let all = SHOW_ALL.get();
-    let gen = APP_GEN.load(Relaxed);
-    let cached = FILTER_CACHE.with_borrow(|c| (c.0 == q && c.1 == all && c.2 == gen).then(|| c.3.clone()));
+    let revision = APP_GEN.load(Relaxed);
+    let cached = FILTER_CACHE.with_borrow(|c| (c.0 == q && c.1 == all && c.2 == revision).then(|| c.3.clone()));
     if let Some(v) = cached {
         return v;
     }
     let v = filtered_inner(&q, all);
-    FILTER_CACHE.with_borrow_mut(|c| *c = (q, all, gen, v.clone()));
+    FILTER_CACHE.with_borrow_mut(|c| *c = (q, all, revision, v.clone()));
     v
 }
 
