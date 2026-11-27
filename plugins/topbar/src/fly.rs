@@ -1,10 +1,12 @@
 // Own flyouts instead of the stock Windows ones: Start (search + all apps + power), Wi-Fi, volume, battery
 // (+ brightness), calendar. One popup window; what it shows depends on `Kind`.
 use super::*;
-use std::sync::Mutex;
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicI32, Ordering::Relaxed},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicI32, Ordering::Relaxed},
+    },
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -13,7 +15,8 @@ pub enum Kind {
     Wifi,
     Cal,
     Start,
-    Menu, // right-click menu of the bar
+    Menu,  // right-click menu of the bar
+    Power, // one power button's submenu
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -32,10 +35,13 @@ enum Act {
     CalPrev,
     CalNext,
     CalToday,
-    App(usize), // index into the filtered list
-    Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
-    Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
-    Keyboard,   // the on-screen keyboard button in the Start search field
+    App(usize),  // index into the filtered list
+    PowerMenu,   // the single power button of the Start panel
+    ViewAll,     // switch Start from pinned grid to the all-apps list
+    ViewPins,    // switch Start back to the pinned grid
+    Power(u8),   // 0 lock, 1 sleep, 2 restart, 3 shut down
+    Media(u8),   // quick settings' player: 0 previous, 1 play / pause, 2 next
+    Keyboard,    // the on-screen keyboard button in the Start search field
 }
 
 /// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
@@ -93,6 +99,8 @@ static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start m
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
 const ROWS: usize = 11;
+const GRID_COLS: usize = 6;
+const GRID_ROWS: usize = 5;
 
 thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
@@ -106,6 +114,7 @@ thread_local! {
     static CONNECTING: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // the network being joined and since when: its row animates
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+    static SHOW_ALL: Cell<bool> = const { Cell::new(false) }; // Start: pinned grid by default, all-apps list on demand
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
@@ -260,7 +269,9 @@ fn score(name: &str, q: &str) -> Option<u8> {
 
 // ---------- apps pinned to the Start panel (empty at first; added from right-click menus) ----------
 
-static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // paths of .lnk / .exe files, in the order they were added
+static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // legacy WinRust pins, still toggled from context menus
+static WIN_PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // real Windows Start pins, from start2.bin
+static SLEEP_OK: OnceLock<bool> = OnceLock::new();
 
 fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
@@ -272,6 +283,370 @@ fn pinned_load() {
 
 fn wstr(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..w.iter().position(|&c| c == 0).unwrap_or(w.len())])
+}
+
+struct Mt {
+    state: [u32; 624],
+    idx: usize,
+}
+
+impl Mt {
+    fn new(seed: u32) -> Self {
+        let mut state = [0u32; 624];
+        state[0] = seed;
+        for i in 1..624 {
+            let x = state[i - 1] ^ (state[i - 1] >> 30);
+            state[i] = x.wrapping_mul(0x6C078965).wrapping_add(i as u32);
+        }
+        Self { state, idx: 624 }
+    }
+
+    fn refresh(&mut self) {
+        for i in 0..624 {
+            let y = (self.state[i] & 0x8000_0000) | (self.state[(i + 1) % 624] & 0x7FFF_FFFF);
+            let mut v = self.state[(i + 397) % 624] ^ (y >> 1);
+            if y & 1 != 0 {
+                v ^= 0x9908_B0DF;
+            }
+            self.state[i] = v;
+        }
+        self.idx = 0;
+    }
+
+    fn next(&mut self) -> u32 {
+        if self.idx >= 624 {
+            self.refresh();
+        }
+        let mut y = self.state[self.idx];
+        self.idx += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9D2C_5680;
+        y ^= (y << 15) & 0xEFC6_0000;
+        y ^ (y >> 18)
+    }
+
+    fn discard(&mut self, n: usize) {
+        for _ in 0..n {
+            _ = self.next();
+        }
+    }
+}
+
+fn uniform(mt: &mut Mt, range: u32) -> u32 {
+    if range == 0 {
+        return 0;
+    }
+    if range == u32::MAX {
+        return mt.next();
+    }
+    let bound = range as u64 + 1;
+    loop {
+        let v = mt.next() as u64;
+        let rem = (v % bound) as u32;
+        let a = 0xFFFF_FFFFu64 / bound <= v / bound;
+        let b = 0xFFFF_FFFFu64 % bound != range as u64;
+        if !(a && b) {
+            return rem;
+        }
+    }
+}
+
+fn alpha_key(seed: u32, len: usize) -> Vec<u8> {
+    let mut mt = Mt::new(seed);
+    let v = loop {
+        let v = mt.next() as u64;
+        if v / 0x3E9 <= 0x417873 {
+            break v;
+        }
+    };
+    mt.discard((v % 0x3E9) as usize);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        let w = loop {
+            let w = mt.next() as u64;
+            if w / 0x60 <= 0x2AAAAA9 {
+                break w;
+            }
+        };
+        out.push((w % 0x60 + 0x20) as u8);
+    }
+    out
+}
+
+fn symmetric_key(seed: u32) -> ([u8; 32], [u8; 16]) {
+    let mut mt = Mt::new(seed);
+    let key_seed = mt.next();
+    let off = uniform(&mut mt, 0x80 - 0x40);
+    let iv_seed = mt.next();
+    let full = alpha_key(key_seed, 0x40 + off as usize);
+    let iv = alpha_key(iv_seed, 0x10);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&full[..32]);
+    let mut iv16 = [0u8; 16];
+    iv16.copy_from_slice(&iv[..16]);
+    (key, iv16)
+}
+
+fn decrypt_start2(bytes: &[u8]) -> Option<String> {
+    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    const MAGIC: [u8; 16] = [0xE2, 0x7A, 0xE1, 0x4B, 0x01, 0xFC, 0x4D, 0x1B, 0x9C, 0x00, 0x81, 0x0B, 0xDE, 0x6E, 0x51, 0x85];
+    if bytes.len() < 0x2C || bytes[..16] != MAGIC {
+        return None;
+    }
+    let low = u32::from_le_bytes(bytes[0x20..0x24].try_into().ok()?);
+    let high = u32::from_le_bytes(bytes[0x24..0x28].try_into().ok()?);
+    let total = u32::from_le_bytes(bytes[0x28..0x2C].try_into().ok()?) as usize;
+    if total < 0x200 {
+        return None;
+    }
+    let clen = total - 0x200;
+    if clen == 0 || clen % 16 != 0 || bytes.len() < 0x2C + clen + 0x200 {
+        return None;
+    }
+    let pre = (Mt::new(0x00AF4D97u32 ^ low).next() & 0x1FF) as usize;
+    let off = 0x2C + pre;
+    if bytes.len() < off + clen + 0x200 - pre {
+        return None;
+    }
+    let (key, iv) = symmetric_key(high ^ low ^ 0x3B21D91E);
+    let mut buf = bytes[off..off + clen].to_vec();
+    let plain = cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, &iv)
+        .ok()?
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .ok()?;
+    String::from_utf8(plain.to_vec()).ok()
+}
+
+fn json_string(s: &str) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                if i >= b.len() {
+                    return None;
+                }
+                match b[i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if i + 4 >= b.len() {
+                            return None;
+                        }
+                        let hex = std::str::from_utf8(&b[i + 1..i + 5]).ok()?;
+                        let cp = u16::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(cp as u32)?);
+                        i += 4;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => {
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8() - 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn pinned_ids(json: &str) -> Vec<String> {
+    let Some(p) = json.find("\"pinnedList\"") else { return Vec::new() };
+    let rest = &json[p..];
+    let Some(lb) = rest.find('[') else { return Vec::new() };
+    let b = rest.as_bytes();
+    let (mut i, mut depth, mut quoted, mut escaped) = (lb, 0i32, false, false);
+    let mut rb = None;
+    while i < b.len() {
+        let c = b[i];
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                quoted = false;
+            }
+        } else {
+            match c {
+                b'"' => quoted = true,
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        rb = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let Some(rb) = rb else { return Vec::new() };
+    let mut s = &rest[lb..=rb];
+    let mut out = Vec::new();
+    while let Some(p) = s.find("\"id\"") {
+        s = &s[p + 4..];
+        let t = s.trim_start();
+        if !t.starts_with(':') {
+            continue;
+        }
+        s = t[1..].trim_start();
+        let Some((id, used)) = json_string(s) else { break };
+        if !id.starts_with('{') {
+            out.push(id);
+        }
+        s = &s[used..];
+    }
+    out
+}
+
+fn env_path(name: &str, fallback: &str) -> String {
+    std::env::var_os(name)
+        .map(|p| PathBuf::from(p).to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn expand_w_path(raw: &str) -> String {
+    let pairs = [
+        ("6D809377-6AF0-444B-8957-A3773F02200E", env_path("ProgramFiles", r"C:\Program Files")),
+        ("7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E", env_path("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+        ("1AC14E77-02E7-4E5D-B744-2EB1AE5198B7", format!(r"{}\System32", env_path("SystemRoot", r"C:\Windows"))),
+        ("F38BF404-1D43-42F2-9305-67DE0B28FC23", env_path("SystemRoot", r"C:\Windows")),
+    ];
+    let mut s = raw.to_string();
+    for (guid, root) in pairs {
+        let prefix = format!("{{{guid}}}\\");
+        if let Some(rest) = s.strip_prefix(&prefix) {
+            s = format!("{root}\\{rest}");
+            break;
+        }
+    }
+    s
+}
+
+fn app_name_from(id: &str) -> String {
+    let raw = id.strip_prefix("W~").or_else(|| id.strip_prefix("P~")).unwrap_or(id);
+    let name = if let Some((_, app)) = raw.rsplit_once('!') {
+        app.to_string()
+    } else if raw.contains('\\') || raw.contains('/') {
+        std::path::Path::new(raw).file_stem().unwrap_or_default().to_string_lossy().to_string()
+    } else {
+        raw.to_string()
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => name,
+    }
+}
+
+fn pinned_indices(apps: &mut Vec<(String, Vec<u16>)>) -> Vec<usize> {
+    let ids = WIN_PINNED.lock().unwrap().clone();
+    ids.iter()
+        .map(|id| {
+            let raw = id.strip_prefix("W~").or_else(|| id.strip_prefix("P~")).unwrap_or(id);
+            if let Some(aumid) = id.strip_prefix("P~") {
+                let target = wide(&format!("shell:AppsFolder\\{aumid}"));
+                if let Some(i) = apps.iter().position(|a| a.1 == target) {
+                    return i;
+                }
+            }
+            let path = expand_w_path(raw);
+            let w = wide(&path);
+            if let Some(i) = apps.iter().position(|a| a.1 == w) {
+                return i;
+            }
+            unsafe {
+                for (i, a) in apps.iter().enumerate() {
+                    let target = lnk_target(&a.1);
+                    if !target.is_empty() && target.eq_ignore_ascii_case(&path) {
+                        return i;
+                    }
+                }
+            }
+            let lower = raw.to_lowercase();
+            if lower == "chrome" || lower == "microsoft.windows.explorer" {
+                let key = if lower == "chrome" { "chrome" } else { "explorer" };
+                if let Some(i) = apps.iter().position(|a| a.0.to_lowercase().contains(key)) {
+                    return i;
+                }
+            }
+            let name = app_name_from(id).to_lowercase();
+            if let Some(i) = apps.iter().position(|a| {
+                let n = a.0.to_lowercase();
+                n == name || n.starts_with(&name)
+            }) {
+                return i;
+            }
+            apps.push((app_name_from(id), w));
+            apps.len() - 1
+        })
+        .collect()
+}
+
+fn windows_pinned_load() {
+    let ids = std::env::var_os("LOCALAPPDATA")
+        .and_then(|local| {
+            let path = PathBuf::from(local).join(r"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\start2.bin");
+            let bytes = std::fs::read(path).ok()?;
+            let json = decrypt_start2(&bytes)?;
+            Some(pinned_ids(&json))
+        })
+        .unwrap_or_default();
+    *WIN_PINNED.lock().unwrap() = ids;
+}
+
+fn sleep_supported() -> bool {
+    *SLEEP_OK.get_or_init(|| {
+        use std::os::windows::process::CommandExt;
+        let Ok(out) = Command::new("powercfg").arg("/a").creation_flags(NO_WINDOW).output() else { return false };
+        let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        let Some(avail) = text.split("the following sleep states are available on this system").nth(1) else { return false };
+        let avail = avail.split("the following sleep states are not available").next().unwrap_or("");
+        ["standby (s1)", "standby (s2)", "standby (s3)", "standby (s0 low power idle)"].iter().any(|k| avail.contains(k))
+    })
+}
+
+fn power_items() -> Vec<(u8, String)> {
+    let mut v = vec![
+        (0, t!("Блокировка", "Lock", ja: "ロック", pt: "Bloquear", zh: "锁定").to_string()),
+        (2, t!("Перезагрузка", "Restart", ja: "再起動", pt: "Reiniciar", zh: "重启").to_string()),
+        (3, t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机").to_string()),
+    ];
+    if sleep_supported() {
+        v.insert(1, (1, t!("Сон", "Sleep", ja: "スリープ", pt: "Suspender", zh: "睡眠").to_string()));
+    }
+    v
+}
+
+fn power_glyph(p: u8) -> &'static str {
+    match p {
+        0 => "\u{E72E}",
+        1 => "\u{E708}",
+        2 => "\u{E777}",
+        _ => "\u{E7E8}",
+    }
+}
+
+fn start_list_mode() -> bool {
+    SHOW_ALL.get() || !QUERY.with_borrow(|q| q.is_empty())
 }
 
 pub fn start_pinned(path: &str) -> bool {
@@ -375,25 +750,11 @@ fn find_loose_exes(hw: HWND) {
 fn filtered() -> Vec<usize> {
     let q = QUERY.with_borrow(|q| q.to_lowercase());
     let mut apps = APPS.lock().unwrap();
+    if q.is_empty() && !SHOW_ALL.get() {
+        return pinned_indices(&mut apps);
+    }
     if q.is_empty() {
-        let pinned = PINNED.lock().unwrap();
-        // nothing pinned yet: every app, A to Z, like Windows' "All apps" (an empty Start read as "no apps found", #72)
-        if pinned.is_empty() {
-            return (0..apps.len()).collect();
-        }
-        // nothing typed: only what the user pinned (an app that is not a Start menu shortcut joins the list on demand)
-        return pinned
-            .iter()
-            .map(|p| {
-                let w = wide(p);
-                apps.iter().position(|a| a.1 == w).unwrap_or_else(|| {
-                    let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
-                    let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
-                    apps.push((name, w));
-                    apps.len() - 1
-                })
-            })
-            .collect();
+        return (0..apps.len()).collect();
     }
     // typed in the wrong layout: those matches come after the direct ones
     let fq = flip_layout(&q);
@@ -629,6 +990,7 @@ fn size(k: Kind) -> (i32, i32) {
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => (560, 640),
         Kind::Menu => (MW, menu_rows().1),
+        Kind::Power => (240, 12 + 38 * power_items().len() as i32),
     }
 }
 
@@ -741,11 +1103,27 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             let heads: Vec<bool> = MITEMS.with_borrow(|m| m.iter().map(|it| it.head).collect());
             menu_rows().0.into_iter().enumerate().filter(|(i, _)| !heads[*i]).map(|(i, (t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect()
         }
+        Kind::Power => power_items()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (p, _))| (r(6, 6 + 38 * i as i32, w - 6, 6 + 38 * (i as i32 + 1)), Act::Power(p)))
+            .collect(),
         Kind::Start => {
             let f = filtered();
             let s = SCROLL.get();
-            let mut v: Vec<_> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, 76 + 40 * i as i32, w - 12, 76 + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
-            v.extend((0..4u8).map(|i| (r(w - 16 - 4 * 44 + 44 * i as i32, h - 52, w - 16 - 4 * 44 + 44 * (i as i32 + 1) - 4, h - 12), Act::Power(i))));
+            let mut v: Vec<_> = if start_list_mode() {
+                (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, 76 + 40 * i as i32, w - 12, 76 + 40 * (i as i32 + 1)), Act::App(s + i))).collect()
+            } else {
+                (0..(GRID_COLS * GRID_ROWS).min(f.len()))
+                    .map(|i| {
+                        let (cx, cy) = (i % GRID_COLS, i / GRID_COLS);
+                        let (l, t) = (16 + 84 * cx as i32, 76 + 84 * cy as i32);
+                        (r(l, t, l + 80, t + 80), Act::App(i))
+                    })
+                    .collect()
+            };
+            v.push((r(w - 152, 24, w - 68, 52), if SHOW_ALL.get() { Act::ViewPins } else { Act::ViewAll }));
+            v.push((r(w - 100, h - 52, w - 16, h - 12), Act::PowerMenu));
             v.push((r(w - 58, 24, w - 26, 52), Act::Keyboard)); // inside the search field, at its right end
             v
         }
@@ -760,6 +1138,7 @@ fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
 
 pub fn init(hi: HINSTANCE) {
     pinned_load();
+    windows_pinned_load();
     unsafe {
         let class = wide("topbar_fly");
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
@@ -823,6 +1202,11 @@ thread_local! {
 const MW: i32 = 272; // menu width
 const MROW: i32 = 38;
 const MHEAD_H: i32 = 58;
+
+pub fn power_menu_at(cx: i32) {
+    MENU_X.set(cx);
+    toggle(Kind::Power);
+}
 
 /// Menu flyout above the bar, centered on screen x `cx`. `pick` gets the index of the chosen item (not called on cancel).
 /// A right click while a menu is open replaces it.
@@ -961,6 +1345,7 @@ pub fn toggle(k: Kind) {
         HV.with_borrow_mut(|m| m.retain(|k, _| *k < 1_000_000)); // flyout keys are >= 1_000_000: no stale glow from the last panel
         CTX.set(None);
         QUERY.set(String::new());
+        SHOW_ALL.set(false);
         SELALL.set(false);
         SCROLL.set(0);
         SEL.set(0);
@@ -983,6 +1368,7 @@ pub fn toggle(k: Kind) {
             }
             Kind::Start => {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
+                windows_pinned_load(); // read the current real Windows Start pins
                 std::thread::spawn(load_apps); // apps installed since the last open show up (the panel repaints every second)
             }
             _ => {}
@@ -991,11 +1377,11 @@ pub fn toggle(k: Kind) {
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let x = if vert() { side_x(w) } else { match k {
             Kind::Start => (sw - w) / 2,
-            Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
+            Kind::Menu | Kind::Power => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
             _ => sw - w - sc(8),
         } };
         let class = wide("topbar_fly");
-        let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).clamp(sc(8), GetSystemMetrics(SM_CYSCREEN) - h - sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
+        let fy = if vert() && matches!(k, Kind::Menu | Kind::Power) { (MENU_X.get() - h / 2).clamp(sc(8), GetSystemMetrics(SM_CYSCREEN) - h - sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
         if k == Kind::Start {
@@ -1222,12 +1608,27 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 _ => {}
             }
         }
+        Act::ViewAll | Act::ViewPins => {
+            SHOW_ALL.set(a == Act::ViewAll);
+            SCROLL.set(0);
+            SEL.set(0);
+            unsafe { InvalidateRect(FH.get(), null(), 0) };
+        }
+        Act::PowerMenu => {
+            let (x, y) = FIN.get();
+            let mid = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+            MENU_X.set(if vert() { y + mid.1 } else { x + mid.0 });
+            toggle(Kind::Power);
+        }
         Act::App(i) => {
             if launch(i) {
                 close();
             }
         }
         Act::Power(p) => {
+            if p == 1 && !sleep_supported() {
+                return;
+            }
             if p >= 2 && CONFIRM.get() != p as i32 {
                 CONFIRM.set(p as i32); // first click only arms it
                 return;
@@ -1725,6 +2126,26 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 }
             });
         }
+        Kind::Power => {
+            let items = power_items();
+            for (rc, a) in rects(k) {
+                let Act::Power(p) = a else { continue };
+                let armed = CONFIRM.get() == p as i32;
+                g(a, rc, pal().bg, if p >= 2 && armed { mix(pal().bg, BAD, 0.22) } else { pal().hover }, sc(8));
+                SelectObject(dc, f_glyph);
+                text(dc, power_glyph(p), RECT { left: rc.left + sc(14), ..rc }, if p >= 2 && armed { BAD } else { pal().text }, DT_CENTER);
+                SelectObject(dc, f_txt);
+                let label = items.iter().find(|(q, _)| *q == p).map(|(_, s)| s.as_str()).unwrap_or("");
+                text(dc, label, RECT { left: rc.left + sc(50), right: rc.right - sc(14), ..rc }, if p >= 2 && armed { BAD } else { pal().text }, DT_LEFT);
+            }
+            SelectObject(dc, f_small);
+            let hint = match CONFIRM.get() {
+                2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启").to_string(),
+                3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机").to_string(),
+                _ => String::new(),
+            };
+            text(dc, &hint, r(14, h - 24, w - 14, h - 6), pal().dim, DT_LEFT);
+        }
         Kind::Start => {
             surface(dc, r(20, 20, w - 20, 56), card, sc(36));
             SelectObject(dc, f_glyph);
@@ -1732,9 +2153,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
             SelectObject(dc, f_txt);
             let q = QUERY.with_borrow(|q| q.clone());
             if q.is_empty() {
-                text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用"), r(64, 20, w - 64, 56), pal().dim, DT_LEFT);
+                text(dc, t!("Введите для поиска", "Type to search apps", ja: "アプリを検索", pt: "Digite para pesquisar apps", zh: "输入以搜索应用"), r(64, 20, w - 164, 56), pal().dim, DT_LEFT);
             } else {
-                text(dc, &q, r(64, 20, w - 64, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
+                text(dc, &q, r(64, 20, w - 164, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
             }
             if let Some((kr, ka)) = rects(k).into_iter().find(|(_, a)| *a == Act::Keyboard) {
                 g(ka, kr, card, mix(card, pal().text, 0.1), sc(14));
@@ -1745,9 +2166,18 @@ unsafe fn paint(hw: HWND, k: Kind) {
             let f = filtered();
             if f.is_empty() {
                 if q.is_empty() {
-                    text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有"), r(24, 76, w - 24, 106), pal().text, DT_LEFT);
-                    text(dc, t!("Перетащите приложение или файл на кнопку «Пуск», чтобы добавить", "Drag an app or file onto the Start button to add it", ja: "スタート ボタンにアプリやファイルをドラッグして追加します", pt: "Arraste um app ou arquivo para o botão Iniciar para adicionar", zh: "把应用或文件拖到“开始”按钮即可添加"), r(24, 106, w - 24, 134), pal().dim, DT_LEFT);
-                    text(dc, t!("Или найдите приложение и добавьте его из меню по правой кнопке", "Or search an app and right-click it → Add to Start", ja: "またはアプリを検索し、右クリックして「スタートに追加」を選びます", pt: "Ou pesquise um app e use o menu do botão direito → Adicionar ao Iniciar", zh: "或者搜索应用，右键点击 → 添加到开始菜单"), r(24, 134, w - 24, 162), pal().dim, DT_LEFT);
+                    let (title, sub) = if SHOW_ALL.get() {
+                        (t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用"), String::new())
+                    } else {
+                        (
+                            t!("Нет закреплённых приложений", "No pinned apps", ja: "ピン留めされたアプリはありません", pt: "Nenhum app fixado", zh: "没有已固定的应用"),
+                            t!("Закрепите приложение в меню «Пуск» Windows или нажмите «Все приложения»", "Pin an app in Windows Start, or click All apps", ja: "Windows のスタートでピン留めするか、「すべてのアプリ」をクリック", pt: "Fixe um app no Iniciar do Windows ou clique em Todos os apps", zh: "在 Windows 开始菜单固定应用，或点击“所有应用”").to_string(),
+                        )
+                    };
+                    text(dc, title, r(24, 76, w - 24, 106), pal().text, DT_LEFT);
+                    if !sub.is_empty() {
+                        text(dc, &sub, r(24, 106, w - 24, 134), pal().dim, DT_LEFT);
+                    }
                 } else {
                     text(dc, t!("Приложения не найдены", "No apps found", ja: "アプリが見つかりません", pt: "Nenhum app encontrado", zh: "未找到应用"), r(24, 76, w - 24, 116), pal().dim, DT_LEFT);
                 }
@@ -1779,21 +2209,38 @@ unsafe fn paint(hw: HWND, k: Kind) {
                                 lnk_icon(&app.1, &t)
                             })
                         });
-                        if !ic.is_null() {
-                            DrawIconEx(dc, rc.left + sc(13), (rc.top + rc.bottom - icon_px()) / 2, ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL); // at its loaded size: no stretching
+                        if !start_list_mode() {
+                            if !ic.is_null() {
+                                DrawIconEx(dc, (rc.left + rc.right - icon_px()) / 2, rc.top + sc(12), ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL);
+                            }
+                            SelectObject(dc, f_small);
+                            text(dc, &app.0, RECT { left: rc.left + sc(4), top: rc.top + sc(50), right: rc.right - sc(4), bottom: rc.bottom - sc(4) }, pal().text, DT_CENTER);
+                            SelectObject(dc, f_txt);
+                        } else {
+                            if !ic.is_null() {
+                                DrawIconEx(dc, rc.left + sc(13), (rc.top + rc.bottom - icon_px()) / 2, ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL); // at its loaded size: no stretching
+                            }
+                            let store = wstr(&app.1).starts_with("shell:");
+                            text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
+                            SelectObject(dc, f_small);
+                            let kind = if sel && !q.is_empty() { "Enter ↵" } else if store { t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用") } else { "" };
+                            text(dc, kind, RECT { left: rc.right - sc(110), top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, pal().dim, DT_RIGHT);
+                            SelectObject(dc, f_txt);
                         }
-                        let store = wstr(&app.1).starts_with("shell:");
-                        text(dc, &app.0, RECT { left: rc.left + sc(52), top: rc.top, right: rc.right - sc(110), bottom: rc.bottom }, pal().text, DT_LEFT);
+                    }
+                    Act::PowerMenu => {
+                        glow(dc, rc.top * 4096 + rc.left + 1_000_002, hot(*a), *rc, pal().bg, pal().hover, sc(8));
+                        SelectObject(dc, f_glyph);
+                        text(dc, "\u{E7E8}", RECT { left: rc.left + sc(8), right: rc.left + sc(34), ..*rc }, pal().text, DT_CENTER);
                         SelectObject(dc, f_small);
-                        let kind = if sel && !q.is_empty() { "Enter ↵" } else if store { t!("Приложение", "App", ja: "アプリ", pt: "App", zh: "应用") } else { "" };
-                        text(dc, kind, RECT { left: rc.right - sc(110), top: rc.top, right: rc.right - sc(14), bottom: rc.bottom }, pal().dim, DT_RIGHT);
+                        text(dc, "Power", RECT { left: rc.left + sc(34), right: rc.right - sc(6), ..*rc }, pal().text, DT_LEFT);
                         SelectObject(dc, f_txt);
                     }
-                    Act::Power(p) => {
-                        let armed = CONFIRM.get() == p as i32;
-                        glow(dc, rc.top * 4096 + rc.left + 1_000_000, armed || hot(*a), *rc, pal().bg, if armed { BAD } else { pal().hover }, sc(8));
-                        SelectObject(dc, f_glyph);
-                        text(dc, ["\u{E72E}", "\u{E708}", "\u{E777}", "\u{E7E8}"][p as usize], *rc, pal().text, DT_CENTER);
+                    Act::ViewAll | Act::ViewPins => {
+                        g(*a, *rc, pal().bg, pal().hover, sc(8));
+                        SelectObject(dc, f_small);
+                        text(dc, if *a == Act::ViewAll { "All apps" } else { "Pinned" }, *rc, pal().text, DT_CENTER);
+                        SelectObject(dc, f_txt);
                     }
                     _ => {}
                 }
@@ -1806,7 +2253,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 _ if !note.is_empty() => note,
                 _ => std::env::var("USERNAME").unwrap_or_default(),
             };
-            text(dc, &hint, r(24, h - 52, w - 200, h - 12), pal().dim, DT_LEFT);
+            text(dc, &hint, r(24, h - 52, w - 116, h - 12), pal().dim, DT_LEFT);
         }
     }
 
@@ -1928,12 +2375,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let up = (wp >> 16) as i16 > 0;
             match k {
                 Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
+                Kind::Start if start_list_mode() => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
                 _ => {}
             }
             InvalidateRect(hw, null(), 0);
         }
-        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
+        WM_KEYDOWN if k == Kind::Start && start_list_mode() && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
             let n = filtered().len();
             if n > 0 {

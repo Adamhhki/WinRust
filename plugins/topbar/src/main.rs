@@ -134,8 +134,6 @@ const TAPP: i32 = -1000;
 const SHOWDESK: i32 = -13; // the thin strip right of the clock: show desktop (#87)
 const GEAR: i32 = -12; // the hidden settings anchor, kept for the Style menu's popup position
 const GEAR_X: (i32, i32) = (6, 36); // that anchor's left edge and width, before scaling
-const POW_R: i32 = -15; // Restart button next to the clock (#173)
-const POW_S: i32 = -16; // Shut down button
 const SYS_GRP: i32 = -11; // hover key of the one pill around wifi + volume + battery (they open the same panel)
 const WIN_START: u32 = WM_APP + 10; // posted by the keyboard hook: Win key pressed alone
 const ALT_TAB: u32 = WM_APP + 11; // posted by the keyboard hook: Alt+Tab (wp 1 = Shift held: backwards)
@@ -443,8 +441,6 @@ unsafe fn tip_text(h: i32) -> String {
     match h {
         SEARCH => "Search".into(),
 
-        POW_R => t!("Перезагрузка", "Restart", ja: "再起動", pt: "Reiniciar", zh: "重启").into(),
-        POW_S => t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机").into(),
         0 => "Start".into(),
         TAPP => "Hidden icons".into(),
         GEAR => t!("Стиль", "Style", ja: "スタイル", pt: "Estilo", zh: "样式").into(),
@@ -1361,39 +1357,10 @@ fn refresh_status() {
 
 // ---------- layout / hit-testing ----------
 
-// ---------- Restart and Shut down on the bar (#173): one pill between the system group and the clock ----------
-
-const POWER_KEYS: [i32; 2] = [POW_R, POW_S];
-
-/// Restart or shut down after a confirmation, so a stray click does not end the session.
-unsafe fn power_click(key: i32) {
-    let (q, arg) = if key == POW_R {
-        (t!("Перезагрузить компьютер?", "Restart the computer?", ja: "コンピューターを再起動しますか?", pt: "Reiniciar o computador?", zh: "要重启计算机吗？"), "/r")
-    } else {
-        (t!("Выключить компьютер?", "Shut down the computer?", ja: "コンピューターをシャットダウンしますか?", pt: "Desligar o computador?", zh: "要关闭计算机吗？"), "/s")
-    };
-    if MessageBoxW(BAR.load(Relaxed) as HWND, wide(q).as_ptr(), wide("WinRust").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
-        let _ = Command::new("shutdown.exe").args([arg, "/t", "0"]).creation_flags(NO_WINDOW).spawn();
-    }
-}
-
-/// Draws the power buttons; `cell(start, len)` is the button's rectangle along the bar.
-unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
-    let pill = cell(l.power.0, l.power.1 - l.power.0);
-    fill(dc, pill, mix(pal().bg, pal().hover, 0.6), sc(8));
-    SelectObject(dc, f_glyph);
-    for (i, k) in POWER_KEYS.into_iter().enumerate() {
-        let rc = cell(l.power.0 + i as i32 * sc(32), sc(32));
-        glow(dc, k, hot == k, rc, mix(pal().bg, pal().hover, 0.6), mix(pal().hover, pal().accent, 0.35), sc(8));
-        text(dc, if k == POW_R { "\u{E777}" } else { "\u{E7E8}" }, rc, pal().text, DT_CENTER);
-    }
-}
-
 struct Layout {
     x0: i32, // first slot: the search button; Start and the rest follow
     bw: i32,
     gap: i32,
-    power: (i32, i32),
     apps: (i32, i32),
     sys: (i32, i32),
     clock: (i32, i32),
@@ -1402,8 +1369,7 @@ struct Layout {
 fn layout(w: i32) -> Layout {
     let gap = sc(4);
     let clock = (w - sc(96), w - sc(6));
-    let power = (clock.0 - sc(4) - sc(32) * POWER_KEYS.len() as i32, clock.0 - sc(4));
-    let sys = (power.0 - sc(4) - sc(64 + if BAT.get().0 >= 0 { 66 } else { 0 }), power.0 - sc(4));
+    let sys = (clock.0 - sc(4) - sc(64 + if BAT.get().0 >= 0 { 66 } else { 0 }), clock.0 - sc(4));
     let apps = (sys.0 - sc(24) * tray_count() as i32, sys.0);
     let margin = (w - apps.0) + sc(8); // keep the button group centered and clear of both sides
     let n = BTNS.with_borrow(|b| b.len()) as i32 + LEAD; // + the search slot
@@ -1413,7 +1379,7 @@ fn layout(w: i32) -> Layout {
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = w - margin - (n * (bw + gap) - gap);
     let centered = (w - (fixed * (bw + gap) - gap)) / 2;
-    Layout { x0: if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(sc(6)), bw, gap, power, apps, sys, clock }
+    Layout { x0: if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(sc(6)), bw, gap, apps, sys, clock }
 }
 
 unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -1426,9 +1392,6 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     }
     if x >= l.clock.0 {
         return CLOCK;
-    }
-    if x >= l.power.0 {
-        return POWER_KEYS.get(((x - l.power.0) / sc(32)) as usize).copied().unwrap_or(NONE);
     }
     if x >= l.sys.0 {
         let d = x - l.sys.0;
@@ -1875,7 +1838,6 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
         }
     });
 
-    paint_power(dc, &l, hot, f_glyph, cell);
     let grp = cell(l.sys.0, l.sys.1 - l.sys.0);
     let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
     if tg > 0.01 || pg > 0.0 {
@@ -2091,7 +2053,6 @@ unsafe fn paint(hwnd: HWND) {
     });
 
     // system group: one pill for wifi + volume + battery (like Windows 11: they open one panel)
-    paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
     let grp = tb;
     let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
@@ -2556,7 +2517,7 @@ unsafe fn start_menu() {
         ("Рабочий стол", "Desktop", "デスクトップ", "Área de Trabalho", "桌面", "!desktop"),
         ("Представление задач", "Task View", "タスク ビュー", "Visão de Tarefas", "任务视图", "!taskview"),
     ];
-    let power = [("Блокировка", "Lock", "ロック", "Bloquear", "锁定", "!lock"), ("Сон", "Sleep", "スリープ", "Suspender", "睡眠", "!sleep"), ("Перезагрузка", "Restart", "再起動", "Reiniciar", "重启", "!restart"), ("Завершение работы", "Shut down", "シャットダウン", "Desligar", "关机", "!shutdown")];
+    let power = [("Питание", "Power", "電源", "Energia", "电源", "!power")];
     let mut items = Vec::new();
     let mut targets = Vec::new();
     for (i, (ru, en, ja, pt, zh, to)) in tools.iter().chain(power.iter()).enumerate() {
@@ -2565,9 +2526,9 @@ unsafe fn start_menu() {
         targets.push(*to);
     }
     let head = (null_mut(), "\u{E700}", t!("Пуск", "Start", ja: "開始", pt: "Iniciar", zh: "启动").to_string(), String::new());
-    fly::menu(tip_cx(&bar_layout(bar), 0), Some(head), items, move |i| {
+    let cx = tip_cx(&bar_layout(bar), 0);
+    fly::menu(cx, Some(head), items, move |i| {
         let Some(&to) = targets.get(i) else { return };
-        let quiet = |c: &mut Command| { let _ = c.creation_flags(NO_WINDOW).spawn(); };
         match to {
             "!term" => {
                 let wt = std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join(r"Microsoft\WindowsApps\wt.exe")).filter(|p| p.is_file());
@@ -2577,10 +2538,7 @@ unsafe fn start_menu() {
             "!winrust" => style_menu(),
             "!desktop" => winrust_common::desktop::toggle(),
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
-            "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
-            "!sleep" => fly::sleep_now(),
-            "!restart" => quiet(Command::new("shutdown").args(["/r", "/t", "0"])),
-            "!shutdown" => quiet(Command::new("shutdown").args(["/s", "/t", "0"])),
+            "!power" => fly::power_menu_at(cx),
             _ => open(&wide(to)),
         }
     });
@@ -2775,7 +2733,6 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             });
         }
         SHOWDESK if left => winrust_common::desktop::toggle(),
-        POW_R | POW_S if left => power_click(h),
         TAPP..=-900 => {
             let slot = (h - TAPP) as usize;
             if slot == 0 {
@@ -2856,7 +2813,6 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         SEARCH => l.x0 + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
-        POW_R | POW_S => l.power.0 + POWER_KEYS.iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         WIFI_I => l.sys.0 + sc(16),
         VOL_I => l.sys.0 + sc(48),
         BAT_I => l.sys.0 + sc(97),
