@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicI32, Ordering::Relaxed},
+        atomic::{AtomicI32, AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -115,6 +115,7 @@ thread_local! {
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
     static SHOW_ALL: Cell<bool> = const { Cell::new(false) }; // Start: pinned grid by default, all-apps list on demand
+    static FILTER_CACHE: RefCell<(String, bool, u64, Vec<usize>)> = const { RefCell::new((String::new(), false, u64::MAX, Vec::new())) }; // keeps the pinned grid from rescanning every paint
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
@@ -202,6 +203,7 @@ pub fn load_apps() {
     v.sort_by_key(|a| a.0.to_lowercase());
     v.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     *APPS.lock().unwrap() = v;
+    APP_GEN.fetch_add(1, Relaxed);
 }
 
 /// (display name, app id) of everything in the shell's Apps folder (what the Windows Start menu lists).
@@ -272,13 +274,19 @@ fn score(name: &str, q: &str) -> Option<u8> {
 static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // legacy WinRust pins, still toggled from context menus
 static WIN_PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // real Windows Start pins, from start2.bin
 static SLEEP_OK: OnceLock<bool> = OnceLock::new();
+static APP_GEN: AtomicU64 = AtomicU64::new(0); // bumped when the app / pin lists change, invalidating FILTER_CACHE
 
 fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
 }
 
 fn pinned_load() {
-    *PINNED.lock().unwrap() = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let v = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let mut p = PINNED.lock().unwrap();
+    if *p != v {
+        *p = v;
+        APP_GEN.fetch_add(1, Relaxed);
+    }
 }
 
 fn wstr(w: &[u16]) -> String {
@@ -610,7 +618,11 @@ fn windows_pinned_load() {
             Some(pinned_ids(&json))
         })
         .unwrap_or_default();
-    *WIN_PINNED.lock().unwrap() = ids;
+    let mut w = WIN_PINNED.lock().unwrap();
+    if *w != ids {
+        *w = ids;
+        APP_GEN.fetch_add(1, Relaxed);
+    }
 }
 
 fn sleep_supported() -> bool {
@@ -708,6 +720,7 @@ pub fn start_toggle(path: &str) {
         None => p.push(path.to_string()),
     }
     let _ = std::fs::write(pin_file(), p.join("\n"));
+    APP_GEN.fetch_add(1, Relaxed);
 }
 
 static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -742,33 +755,46 @@ fn find_loose_exes(hw: HWND) {
         }
         drop(apps);
         if added {
+            APP_GEN.fetch_add(1, Relaxed);
             unsafe { InvalidateRect(hw as HWND, null(), 0) };
         }
     });
 }
 
-fn filtered() -> Vec<usize> {
-    let q = QUERY.with_borrow(|q| q.to_lowercase());
+fn filtered_inner(q: &str, all: bool) -> Vec<usize> {
     let mut apps = APPS.lock().unwrap();
-    if q.is_empty() && !SHOW_ALL.get() {
+    if q.is_empty() && !all {
         return pinned_indices(&mut apps);
     }
     if q.is_empty() {
         return (0..apps.len()).collect();
     }
     // typed in the wrong layout: those matches come after the direct ones
-    let fq = flip_layout(&q);
+    let fq = flip_layout(q);
     let mut v: Vec<(u8, u32, usize)> = apps
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
             let n = a.0.to_lowercase();
-            let s = score(&n, &q).or_else(|| score(&n, &fq).map(|s| s + 4))?;
+            let s = score(&n, q).or_else(|| score(&n, &fq).map(|s| s + 4))?;
             Some((s, u32::MAX - uses(&n), i))
         })
         .collect();
     v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
     v.into_iter().map(|x| x.2).collect()
+}
+
+fn filtered() -> Vec<usize> {
+    let q = QUERY.with_borrow(|q| q.to_lowercase());
+    let all = SHOW_ALL.get();
+    let gen = APP_GEN.load(Relaxed);
+    let cached = FILTER_CACHE.with_borrow(|c| (c.0 == q && c.1 == all && c.2 == gen).then(|| c.3.clone()));
+    if let Some(v) = cached {
+        return v;
+    }
+    let v = filtered_inner(&q, all);
+    FILTER_CACHE.with_borrow_mut(|c| *c = (q, all, gen, v.clone()));
+    v
 }
 
 /// The built-in panel through the video driver (`\\.\LCD`, what Windows' own slider talks to): needs no admin rights and no
@@ -2131,7 +2157,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
             for (rc, a) in rects(k) {
                 let Act::Power(p) = a else { continue };
                 let armed = CONFIRM.get() == p as i32;
-                g(a, rc, pal().bg, if p >= 2 && armed { mix(pal().bg, BAD, 0.22) } else { pal().hover }, sc(8));
+                if hot(a) {
+                    fill(dc, rc, if p >= 2 && armed { mix(pal().bg, BAD, 0.22) } else { pal().hover }, sc(8));
+                }
                 SelectObject(dc, f_glyph);
                 text(dc, power_glyph(p), RECT { left: rc.left + sc(14), ..rc }, if p >= 2 && armed { BAD } else { pal().text }, DT_CENTER);
                 SelectObject(dc, f_txt);
@@ -2158,7 +2186,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 text(dc, &q, r(64, 20, w - 164, 56), if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
             }
             if let Some((kr, ka)) = rects(k).into_iter().find(|(_, a)| *a == Act::Keyboard) {
-                g(ka, kr, card, mix(card, pal().text, 0.1), sc(14));
+                if hot(ka) {
+                    fill(dc, kr, mix(card, pal().text, 0.1), sc(14));
+                }
                 SelectObject(dc, f_glyph);
                 text(dc, "\u{E765}", kr, if hot(ka) { pal().text } else { pal().dim }, DT_CENTER); // keyboard
                 SelectObject(dc, f_txt);
@@ -2199,7 +2229,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             BUSY.set(BUSY.get() || pulse > 0.0);
                             fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
                         }
-                        g(*a, *rc, if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(8));
+                        if hot(*a) {
+                            fill(dc, *rc, if sel { mix(pal().hover, pal().accent, 0.18) } else { pal().hover }, sc(8));
+                        }
                         if sel {
                             fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
                         }
@@ -2229,7 +2261,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         }
                     }
                     Act::PowerMenu => {
-                        glow(dc, rc.top * 4096 + rc.left + 1_000_002, hot(*a), *rc, pal().bg, pal().hover, sc(8));
+                        if hot(*a) {
+                            fill(dc, *rc, pal().hover, sc(8));
+                        }
                         SelectObject(dc, f_glyph);
                         text(dc, "\u{E7E8}", RECT { left: rc.left + sc(8), right: rc.left + sc(34), ..*rc }, pal().text, DT_CENTER);
                         SelectObject(dc, f_small);
@@ -2237,7 +2271,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         SelectObject(dc, f_txt);
                     }
                     Act::ViewAll | Act::ViewPins => {
-                        g(*a, *rc, pal().bg, pal().hover, sc(8));
+                        if hot(*a) {
+                            fill(dc, *rc, pal().hover, sc(8));
+                        }
                         SelectObject(dc, f_small);
                         text(dc, if *a == Act::ViewAll { "All apps" } else { "Pinned" }, *rc, pal().text, DT_CENTER);
                         SelectObject(dc, f_txt);
