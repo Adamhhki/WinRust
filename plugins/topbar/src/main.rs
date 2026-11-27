@@ -148,6 +148,7 @@ static WIN_ALONE: AtomicBool = AtomicBool::new(false);
 static BAR: AtomicIsize = AtomicIsize::new(0); // the bar window, for the hook thread
 static BAR_BG: AtomicIsize = AtomicIsize::new(0); // the translucent background window behind the bar
 static GLASS: AtomicBool = AtomicBool::new(false); // the bar draws only content; BAR_BG supplies the background
+static SYNCING_BG: AtomicBool = AtomicBool::new(false); // guards the z-order hand-off between the two windows
 const BG_KEY: u32 = 0x00FF00FF; // magenta: transparent in the layered bar, never used by the controls
 const WIN_NUM: u32 = WM_APP + 15; // posted by the keyboard hook: Win+1..9 (wp 0..8) = the n-th button of the bar
 const WIN_X: u32 = WM_APP + 17; // posted by the keyboard hook: Win+X = our power-user menu (start_menu)
@@ -738,7 +739,7 @@ unsafe fn hide_taskbar_if_shown() {
 /// Keeps the translucent background window under the bar (same place, size and visibility).
 unsafe fn sync_bg(hwnd: HWND) {
     let bg = BAR_BG.load(Relaxed) as HWND;
-    if bg.is_null() {
+    if bg.is_null() || SYNCING_BG.swap(true, Relaxed) {
         return;
     }
     let mut r: RECT = zeroed();
@@ -749,6 +750,8 @@ unsafe fn sync_bg(hwnd: HWND) {
     } else {
         ShowWindow(bg, SW_HIDE);
     }
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    SYNCING_BG.store(false, Relaxed);
 }
 
 /// The bar itself becomes a colour-keyed layer with opaque controls; the background window supplies the translucent part.
