@@ -120,6 +120,7 @@ thread_local! {
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
+    static KEYNAV: Cell<bool> = const { Cell::new(false) }; // only paint the selection once the arrow keys are used
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
     static MENU_X: Cell<i32> = const { Cell::new(0) };
@@ -203,6 +204,7 @@ pub fn load_apps() {
     v.sort_by_key(|a| a.0.to_lowercase());
     v.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     *APPS.lock().unwrap() = v;
+    LAST_APPS_LOAD.store(unsafe { now_ms() }, Relaxed);
     APP_GEN.fetch_add(1, Relaxed);
 }
 
@@ -275,6 +277,10 @@ static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // legacy WinRust pi
 static WIN_PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // real Windows Start pins, from start2.bin
 static SLEEP_OK: OnceLock<bool> = OnceLock::new();
 static APP_GEN: AtomicU64 = AtomicU64::new(0); // bumped when the app / pin lists change, invalidating FILTER_CACHE
+static LAST_APPS_LOAD: AtomicU64 = AtomicU64::new(0); // apps are rescanned at most every ten minutes, not on every Start click
+static ICON_REQ: OnceLock<std::sync::mpsc::Sender<(isize, Vec<u16>)>> = OnceLock::new();
+static ICON_RES: OnceLock<Mutex<std::sync::mpsc::Receiver<(isize, Vec<u16>, isize)>>> = OnceLock::new();
+const WM_FLY_ICON: u32 = WM_APP + 20;
 
 fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
@@ -1165,6 +1171,21 @@ fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
 pub fn init(hi: HINSTANCE) {
     pinned_load();
     windows_pinned_load();
+    let (req_tx, req_rx) = std::sync::mpsc::channel();
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    _ = ICON_REQ.set(req_tx);
+    _ = ICON_RES.set(Mutex::new(res_rx));
+    std::thread::spawn(move || {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        for (hwnd, path) in req_rx {
+            unsafe {
+                let mut sfi: SHFILEINFOW = zeroed();
+                SHGetFileInfoW(path.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
+                _ = res_tx.send((hwnd, path, sfi.hIcon as isize));
+                PostMessageW(hwnd as HWND, WM_FLY_ICON, 0, 0);
+            }
+        }
+    });
     unsafe {
         let class = wide("topbar_fly");
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
@@ -1372,6 +1393,7 @@ pub fn toggle(k: Kind) {
         CTX.set(None);
         QUERY.set(String::new());
         SHOW_ALL.set(false);
+        KEYNAV.set(false);
         SELALL.set(false);
         SCROLL.set(0);
         SEL.set(0);
@@ -1395,7 +1417,14 @@ pub fn toggle(k: Kind) {
             Kind::Start => {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
                 windows_pinned_load(); // read the current real Windows Start pins
-                std::thread::spawn(load_apps); // apps installed since the last open show up (the panel repaints every second)
+                ICONS.with_borrow_mut(|m| m.retain(|_, v| !v.is_null())); // retry icons whose result was lost while closed
+                let stale = {
+                    let apps = APPS.lock().unwrap();
+                    apps.is_empty() || unsafe { now_ms() }.saturating_sub(LAST_APPS_LOAD.load(Relaxed)) > 600_000
+                };
+                if stale {
+                    std::thread::spawn(load_apps); // new apps show up, but a full scan runs at most every ten minutes
+                }
             }
             _ => {}
         }
@@ -1734,8 +1763,6 @@ unsafe fn paint(hw: HWND, k: Kind) {
     let mut cr: RECT = zeroed();
     GetClientRect(hw, &mut cr);
     BUSY.set(false);
-    let profile = std::env::var_os("WINRUST_FLY_PROFILE").is_some() || std::path::Path::new(r"C:\Users\MYLILI~1\AppData\Local\Temp\opencode\fly-profile.on").exists();
-    let paint_t0 = now_ms();
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
     fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
@@ -2226,7 +2253,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
                             if age < 1.0 && !j.0.is_empty() && app.1 == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
                         });
-                        let sel = i == SEL.get(); // what Enter opens
+                        let sel = KEYNAV.get() && i == SEL.get(); // what Enter opens, only after arrow keys
                         if pulse > 0.0 || sel {
                             BUSY.set(BUSY.get() || pulse > 0.0);
                             fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
@@ -2237,13 +2264,13 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         if sel {
                             fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
                         }
-                        let ic = ICONS.with_borrow_mut(|m| {
-                            *m.entry(app.1.clone()).or_insert_with(|| unsafe {
-                                let mut sfi: SHFILEINFOW = zeroed();
-                                SHGetFileInfoW(app.1.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
-                                sfi.hIcon
-                            })
-                        });
+                        if !ICONS.with_borrow(|m| m.contains_key(&app.1)) {
+                            ICONS.with_borrow_mut(|m| { m.entry(app.1.clone()).or_insert(null_mut()); });
+                            if let Some(tx) = ICON_REQ.get() {
+                                _ = tx.send((FH.get() as isize, app.1.clone()));
+                            }
+                        }
+                        let ic = ICONS.with_borrow(|m| m.get(&app.1).copied().unwrap_or(null_mut()));
                         if !start_list_mode() {
                             if !ic.is_null() {
                                 DrawIconEx(dc, (rc.left + rc.right - icon_px()) / 2, rc.top + sc(12), ic, icon_px(), icon_px(), 0, null_mut(), DI_NORMAL);
@@ -2310,12 +2337,6 @@ unsafe fn paint(hw: HWND, k: Kind) {
         KillTimer(hw, 2);
     }
     EndPaint(hw, &ps);
-    if profile {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(r"C:\Users\MYLILI~1\AppData\Local\Temp\opencode\fly-profile.log") {
-            _ = writeln!(f, "paint {}ms", now_ms() - paint_t0);
-        }
-    }
 }
 
 // ---------- window proc ----------
@@ -2323,6 +2344,19 @@ unsafe fn paint(hw: HWND, k: Kind) {
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_TIMER && wp == 3 {
         anim_step(hw); // also for the fading-out ghost window
+        return 0;
+    }
+    if msg == WM_FLY_ICON {
+        if let Some(rx) = ICON_RES.get() {
+            let mut changed = false;
+            while let Ok((_, path, icon)) = rx.lock().unwrap().try_recv() {
+                ICONS.with_borrow_mut(|m| { m.insert(path, icon as HICON); });
+                changed = true;
+            }
+            if changed && hw == FH.get() {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
         return 0;
     }
     if hw != FH.get() {
@@ -2369,6 +2403,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(hw, null(), 0);
         }
         WM_MOUSEMOVE => {
+            KEYNAV.set(false);
             if DRAG.get() != 0 {
                 let want = if DRAG.get() == 1 { Act::VolSlide } else { Act::BrightSlide };
                 if let Some((rc, a)) = rects(k).into_iter().find(|(_, a)| *a == want) {
@@ -2381,6 +2416,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_LBUTTONDOWN => {
+            KEYNAV.set(false);
             let hit = act_at(k, x, y);
             if CTX.with_borrow(|c| c.is_some()) && !matches!(hit, Some((_, Act::Ctx(_)))) {
                 CTX.set(None); // a click beside the open menu only closes it
@@ -2427,6 +2463,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_KEYDOWN if k == Kind::Start && start_list_mode() && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
+            KEYNAV.set(true);
             let n = filtered().len();
             if n > 0 {
                 let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
