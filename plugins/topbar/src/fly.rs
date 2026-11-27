@@ -2238,9 +2238,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
                         }
                         let ic = ICONS.with_borrow_mut(|m| {
-                            *m.entry(app.1.clone()).or_insert_with(|| {
-                                let t = lnk_target(&app.1);
-                                lnk_icon(&app.1, &t)
+                            *m.entry(app.1.clone()).or_insert_with(|| unsafe {
+                                let mut sfi: SHFILEINFOW = zeroed();
+                                SHGetFileInfoW(app.1.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON);
+                                sfi.hIcon
                             })
                         });
                         if !start_list_mode() {
